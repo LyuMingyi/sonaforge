@@ -12,11 +12,13 @@
 
 import asyncio
 import hashlib
+import os
 import random
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -26,6 +28,8 @@ import sherpa_onnx
 import soundfile as sf
 from scipy.signal import resample_poly
 
+from . import database as db
+from .pronunciation import normalize_for_tts
 from .tts_backends import BaseQwenTTSBackend, create_tts_backend
 
 from .config import (
@@ -46,7 +50,13 @@ from .config import (
 )
 
 # 阿里 3D-Speaker 中文神经网络声纹模型路径与质检阈值
-SV_MODEL_PATH = BACKEND_DIR / "models" / "sv_zh_cn.onnx"
+SV_MODEL_PATH = Path(os.getenv("SV_MODEL_PATH", str(BACKEND_DIR / "models" / "sv_zh_cn.onnx")))
+SV_MODEL_URL = os.getenv(
+    "SV_MODEL_URL",
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
+    "3dspeaker_speech_eres2net_base_200k_sv_zh-cn_16k-common.onnx",
+)
+SV_AUTO_DOWNLOAD = os.getenv("SV_AUTO_DOWNLOAD", "1").strip().lower() not in ("0", "false", "no")
 # 实测：同人不同情绪通常 0.60~0.92，同性别换人/变声约 0.25~0.45
 VOICEPRINT_SIM_THRESHOLD = 0.58
 VOICEPRINT_MAX_RETRIES = 3
@@ -62,12 +72,44 @@ class NeuralVoiceprintExtractor:
 
     def __init__(self):
         self._extractor = None
+        self._disabled = False
         self._lock = threading.Lock()
 
-    def _ensure_loaded(self):
-        if self._extractor is None:
-            if not SV_MODEL_PATH.exists():
-                raise FileNotFoundError(f"缺少中文声纹质检模型: {SV_MODEL_PATH}")
+    def _download_model(self) -> bool:
+        try:
+            SV_MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = SV_MODEL_PATH.with_suffix(".onnx.part")
+            print(f"[TTS-QC] Downloading 3D-Speaker model to {SV_MODEL_PATH} ...")
+            req = urllib.request.Request(SV_MODEL_URL, headers={"User-Agent": "SONAFORGE/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as f:
+                while chunk := resp.read(1024 * 256):
+                    f.write(chunk)
+            if tmp_path.stat().st_size < 1_000_000:
+                raise RuntimeError("downloaded model file unexpectedly small")
+            tmp_path.replace(SV_MODEL_PATH)
+            print(f"[TTS-QC] 3D-Speaker model downloaded ({SV_MODEL_PATH.stat().st_size // (1024 * 1024)} MB)")
+            return True
+        except Exception as e:
+            print(f"[TTS-QC] Auto-download 3D-Speaker failed: {e}")
+            try:
+                tmp_path = SV_MODEL_PATH.with_suffix(".onnx.part")
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return False
+
+    def _ensure_loaded(self) -> bool:
+        if self._extractor is not None:
+            return True
+        if self._disabled:
+            return False
+        if not SV_MODEL_PATH.exists() and SV_AUTO_DOWNLOAD:
+            self._download_model()
+        if not SV_MODEL_PATH.exists():
+            print(f"[TTS-QC] 3D-Speaker model unavailable ({SV_MODEL_PATH}), disabling voiceprint QC fallback")
+            self._disabled = True
+            return False
+        try:
             cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
                 model=str(SV_MODEL_PATH),
                 num_threads=4,
@@ -75,9 +117,15 @@ class NeuralVoiceprintExtractor:
             )
             self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
             print(f"[TTS-QC] 3D-Speaker zh-CN neural verifier ready (dim={self._extractor.dim})")
+            return True
+        except Exception as e:
+            print(f"[TTS-QC] 3D-Speaker model load failed ({e}), disabling voiceprint QC fallback")
+            self._disabled = True
+            return False
 
-    def extract(self, wav: np.ndarray, sr: int = 24000) -> np.ndarray:
-        self._ensure_loaded()
+    def extract(self, wav: np.ndarray, sr: int = 24000) -> Optional[np.ndarray]:
+        if not self._ensure_loaded():
+            return None
         # 内存中极速重采样至 16kHz（24k -> 16k 比例正好 2:3）
         if sr == 24000:
             wav_16k = resample_poly(wav, 2, 3).astype(np.float32)
@@ -107,15 +155,45 @@ def _cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
 class DualQwenTTSEngine:
     def __init__(self):
         self._backend: Optional[BaseQwenTTSBackend] = None
+        self._backend_override: Optional[str] = None
         self._sv = NeuralVoiceprintExtractor()
         # 跨章缓存每位角色的 512 维基准声纹锚点：(book_id, speaker_name, voice_id) -> np.ndarray
         self._char_anchors: dict[tuple[int, str, str], np.ndarray] = {}
         self._lock = threading.Lock()
         self._sample_rate = 24000
 
+    def set_backend_mode(self, mode: Optional[str]) -> str:
+        """动态切换 TTS 后端模式（auto / mlx / cuda / api），无需重启服务。"""
+        normalized = (mode or "").strip().lower() or None
+        if normalized is not None and normalized not in ("auto", "mlx", "cuda", "api"):
+            raise ValueError(f"Unsupported TTS_BACKEND={normalized!r}")
+        with self._lock:
+            self._backend_override = normalized
+            self._backend = None
+        return self.get_backend_mode()
+
+    def get_backend_mode(self) -> str:
+        if self._backend is not None:
+            return self._backend.name
+        if self._backend_override is not None:
+            return self._backend_override
+        try:
+            configured = db.get_app_settings().get("tts_backend")
+            if configured:
+                return str(configured)
+        except Exception:
+            pass
+        return (os.getenv("TTS_BACKEND", "auto") or "auto").strip().lower()
+
     def _get_backend(self) -> BaseQwenTTSBackend:
         if self._backend is None:
-            self._backend = create_tts_backend()
+            override = self._backend_override
+            if override is None:
+                try:
+                    override = db.get_app_settings().get("tts_backend")
+                except Exception:
+                    override = None
+            self._backend = create_tts_backend(backend_override=override)
             print(f"[TTS] Active inference backend: {self._backend.name}")
         return self._backend
 
@@ -187,8 +265,14 @@ class DualQwenTTSEngine:
         seed: Optional[int] = None,
     ) -> tuple[np.ndarray, int]:
         preset = get_voice_preset(voice_id)
+        try:
+            fix_enabled = bool(db.get_app_settings().get("enable_pronunciation_fix", True))
+        except Exception:
+            fix_enabled = None
+        spoken_text = normalize_for_tts(text, enabled=fix_enabled)
+
         if preset.engine_mode == "edge_tts":
-            return self._synthesize_edge_tts(text=text, edge_voice=preset.speaker)
+            return self._synthesize_edge_tts(text=spoken_text, edge_voice=preset.speaker)
 
         instruct = preset.base_instruct
         if not is_narrator and emotion and emotion not in ("自然平和", "正常", "沉稳叙述", "平实叙述", "平静"):
@@ -196,16 +280,25 @@ class DualQwenTTSEngine:
 
         with self._lock:
             backend = self._get_backend()
-            if preset.engine_mode == "voice_design":
+            if hasattr(backend, "synthesize_for_preset"):
+                wav, sr = backend.synthesize_for_preset(
+                    text=spoken_text,
+                    voice_id=preset.voice_id,
+                    speaker=preset.speaker,
+                    language="Chinese",
+                    instruct=instruct,
+                    seed=seed,
+                )
+            elif preset.engine_mode == "voice_design":
                 wav, sr = backend.generate_voice_design(
-                    text=text,
+                    text=spoken_text,
                     language="Chinese",
                     instruct=instruct,
                     seed=seed,
                 )
             else:
                 wav, sr = backend.generate_custom_voice(
-                    text=text,
+                    text=spoken_text,
                     speaker=preset.speaker,
                     language="Chinese",
                     instruct=instruct,
@@ -421,6 +514,9 @@ class DualQwenTTSEngine:
                             seed=char_seed + orig_idx * 17 + attempt * 997,
                         )
                         vec = self._sv.extract(wav, sr)
+                        if vec is None:
+                            best_wav = wav
+                            break
                         if anchor_vec is None:
                             anchor_vec = vec
                             self._char_anchors[anchor_key] = vec

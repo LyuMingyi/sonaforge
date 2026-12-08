@@ -70,8 +70,8 @@ flowchart LR
 
 - **两阶段章节解析**：自动识别 EPUB/TXT 卷内章节标题，对超过 6,000 字的单章进行均匀切分并提取原书封面。
 - **OpenAI 兼容剧本导演**：分离旁白与角色对话、合并人物别名并标注情绪与章节基调，支持跨章尾句上下文衔接与角色音色锁定。
-- **双模型本地合成与声纹校验**：结合 `Qwen3-TTS 1.7B CustomVoice` 与 `VoiceDesign`，通过 `3D-Speaker` 神经声纹模型检测同角色跨句一致性。
-- **跨平台松散耦合推理**：内置 `MLX`（macOS Apple Silicon）与 `CUDA`（Windows / Linux NVIDIA 显卡）两套独立后端，通过 `TTS_BACKEND=auto` 自动选择。
+- **双模型本地合成与云端 API 一键切换**：默认本地结合 `Qwen3-TTS 1.7B CustomVoice` 与 `VoiceDesign`（配合 `3D-Speaker` 声纹校验），也支持通过 `TTS_BACKEND=api` 或 `PUT /api/settings` 运行时切换至云端 TTS API（兼容 OpenAI `/v1/audio/speech` 与阿里云百炼 DashScope Qwen-TTS），零显卡占用且更好应对生僻字与古籍读音。
+- **跨平台松散耦合推理**：内置 `MLX`（macOS Apple Silicon）、`CUDA`（Windows / Linux NVIDIA 显卡）与 `API`（云端语音接口）三套独立后端，通过 `TTS_BACKEND=auto` 自动选择，并支持 TTS 层生僻字/古人名读音映射词典（不影响显示台词）。
 - **7 大题材原声配乐混音**：支持仙侠武侠、西方魔幻、惊悚悬疑、科幻未来、言情治愈、都市日常、历史权谋，内置人声频段避让均衡（`-3.5dB @ 1200Hz`）与人声动态闪避。
 - **零构建本地工作台**：支持中英文一键切换、任务队列随时取消、角色音色在线试听覆写与同步滚动台词跳转播放。
 
@@ -79,10 +79,10 @@ flowchart LR
 
 | 模块 | 模型 / 组件 | 说明 |
 | :--- | :--- | :--- |
-| 剧本导演 LLM | OpenAI 兼容接口（默认 `glm-5-3-flash-260828`） | 角色建档、说话人归属、情绪标注；可替换为 DeepSeek、Qwen 等 |
+| 剧本导演 LLM | OpenAI 兼容接口（默认 `glm-5-3-flash-260828`） | 角色建档、说话人归属、情绪标注；自动适配方舟 Responses API 与标准 Chat Completions（DeepSeek / Qwen / vLLM / OpenAI），可用 `LLM_API_MODE` 显式指定 |
 | 本地 TTS（macOS） | `mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit`<br>`mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit` | 通过 `mlx-audio` 在 Apple Silicon 本地运行 |
 | 本地 TTS（Windows / Linux） | `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`<br>`Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign` | 通过官方 `qwen-tts` 在 NVIDIA CUDA 本地运行 |
-| 声纹一致性校验 | 阿里 3D-Speaker ERes2Net (`sherpa-onnx`) | 512 维中文神经声纹提取与相似度比对 |
+| 声纹一致性校验 | 阿里 3D-Speaker ERes2Net (`sherpa-onnx`) | 512 维中文神经声纹提取与相似度比对；缺少 `backend/models/sv_zh_cn.onnx` 时支持自动下载与平滑降级 |
 | 后端与音频处理 | `FastAPI` · `SQLite` · `FFmpeg` · `edge-tts` | 本地任务队列、音频流、响度标准化与静态前端托管 |
 
 <details>
@@ -162,6 +162,8 @@ cd backend
 
 > [!NOTE]
 > 仓库已包含编译好的前端静态产物 `web/dist`，直接启动后端即可使用，无需安装 Node.js。如需二次开发前端界面，可在 `web/` 目录执行 `npm install && npm run dev`。
+>
+> 如需快速体验完整流程，可直接上传仓库自带的公版古典名著样书节选 [`samples/sanguo_ch1_10.txt`](./samples/sanguo_ch1_10.txt)（《三国演义》第一回至第十回，来源 Project Gutenberg #23950 公版文本）。
 
 ## 版权与免责声明
 
