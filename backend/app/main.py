@@ -59,6 +59,8 @@ class SettingsPayload(BaseModel):
     enable_intro_watermark: bool | None = None
     enable_bgm: bool | None = None
     bgm_volume: float | None = None
+    tts_backend: str | None = None
+    enable_pronunciation_fix: bool | None = None
 
 
 class GenrePayload(BaseModel):
@@ -67,7 +69,12 @@ class GenrePayload(BaseModel):
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "brand": "惊木书苑", "engine": "Dual Qwen3-TTS + Yunjian + 3D-Speaker QC + BGM"}
+    return {
+        "status": "ok",
+        "brand": "惊木书苑",
+        "engine": "Dual Qwen3-TTS + Yunjian + 3D-Speaker QC + BGM",
+        "tts_backend": tts_engine.get_backend_mode(),
+    }
 
 
 @app.get("/api/settings")
@@ -78,7 +85,15 @@ def get_settings():
 @app.put("/api/settings")
 def update_settings(payload: SettingsPayload):
     updates = {k: v for k, v in payload.model_dump().items() if v is not None}
-    return db.update_app_settings(updates)
+    if "tts_backend" in updates:
+        mode = str(updates["tts_backend"]).strip().lower()
+        if mode not in ("auto", "mlx", "cuda", "api"):
+            raise HTTPException(status_code=400, detail=f"无效的 TTS 后端模式: {mode}")
+        updates["tts_backend"] = mode
+    saved = db.update_app_settings(updates)
+    if "tts_backend" in updates:
+        tts_engine.set_backend_mode(updates["tts_backend"])
+    return saved
 
 
 @app.get("/api/voices")

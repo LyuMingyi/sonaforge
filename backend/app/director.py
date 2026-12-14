@@ -5,6 +5,7 @@ GLM-5.3 Flash 导演引擎：
 """
 
 import json
+import os
 import re
 import time
 from datetime import datetime
@@ -72,7 +73,7 @@ def _chunk_chapter_text(text: str, max_chars: int = 3800) -> list[str]:
 
 
 def _extract_json(raw: str) -> dict[str, Any]:
-    raw = raw.strip()
+    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
     # 去除 ```json ... ``` 包裹
     fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.DOTALL)
     if fenced:
@@ -82,37 +83,71 @@ def _extract_json(raw: str) -> dict[str, Any]:
         end = raw.rfind("}")
         if start != -1 and end != -1 and end > start:
             raw = raw[start : end + 1]
-    return json.loads(raw)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        cleaned = re.sub(r",(\s*[}\]])", r"\1", raw)
+        return json.loads(cleaned)
+
+
+LLM_API_MODE = os.getenv("LLM_API_MODE", "auto").strip().lower()
+
+
+def _use_responses_api() -> bool:
+    mode = os.getenv("LLM_API_MODE", LLM_API_MODE).strip().lower()
+    if mode == "responses":
+        return True
+    if mode == "chat":
+        return False
+    return "volces.com" in (ARK_BASE_URL or "").lower()
 
 
 def _call_ark_llm(prompt: str) -> dict[str, Any]:
     client = _get_client()
     last_err: Exception | None = None
+    use_responses = _use_responses_api()
     for attempt in range(3):
         try:
             if attempt > 0:
                 time.sleep(1.5 * attempt)
-            response = client.responses.create(
-                model=ARK_MODEL,
-                input=[{"role": "user", "content": prompt}],
-                extra_body={"thinking": {"type": "disabled"}},
-            )
-            text = getattr(response, "output_text", None)
+            if use_responses:
+                response = client.responses.create(
+                    model=ARK_MODEL,
+                    input=[{"role": "user", "content": prompt}],
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+                text = getattr(response, "output_text", None)
+                if not text:
+                    parts = []
+                    for item in getattr(response, "output", []) or []:
+                        for content in getattr(item, "content", []) or []:
+                            t = getattr(content, "text", None)
+                            if t:
+                                parts.append(t)
+                    text = "\n".join(parts)
+            else:
+                kwargs = {
+                    "model": ARK_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": min(0.7, 0.2 + 0.15 * attempt),
+                    "response_format": {"type": "json_object"},
+                }
+                try:
+                    response = client.chat.completions.create(**kwargs)
+                except Exception as req_err:
+                    if "response_format" in str(req_err).lower():
+                        kwargs.pop("response_format", None)
+                        response = client.chat.completions.create(**kwargs)
+                    else:
+                        raise
+                text = response.choices[0].message.content if response.choices else None
             if not text:
-                parts = []
-                for item in getattr(response, "output", []) or []:
-                    for content in getattr(item, "content", []) or []:
-                        t = getattr(content, "text", None)
-                        if t:
-                            parts.append(t)
-                text = "\n".join(parts)
-            if not text:
-                raise RuntimeError(f"GLM-5.3 Flash 返回内容为空: {response}")
+                raise RuntimeError(f"LLM 返回内容为空: {response}")
             return _extract_json(text)
         except Exception as e:
             last_err = e
-            print(f"[Director] Ark LLM attempt {attempt + 1}/3 failed: {e}")
-    raise RuntimeError(f"GLM-5.3 Flash 连续 3 次调用失败: {last_err}")
+            print(f"[Director] LLM attempt {attempt + 1}/3 failed: {e}")
+    raise RuntimeError(f"LLM 连续 3 次调用失败: {last_err}")
 
 
 # TTS 响应最稳定、无怪异腔调的 8 个标准演播情绪枚举

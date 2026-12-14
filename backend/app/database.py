@@ -3,6 +3,7 @@ SQLite 数据库层：管理书籍、章节、跨章角色音色档案、台词�
 """
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -570,6 +571,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "enable_intro_watermark": True,
     "enable_bgm": True,
     "bgm_volume": 0.24,
+    "tts_backend": (os.getenv("TTS_BACKEND", "auto") or "auto").strip().lower(),
+    "enable_pronunciation_fix": True,
 }
 
 
